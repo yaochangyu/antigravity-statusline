@@ -67,40 +67,53 @@ def update_cache():
             except:
                 pass
 
-        # 檢查更新 (每 6 小時一次，以 SHA-256 比對遠端內容)
+        # 檢查更新 (每 6 小時一次，以 ETag + SHA-256 比對遠端內容)
         now = time.time()
         last_check = existing_cache.get("last_version_check", 0)
         update_available = existing_cache.get("update_available", False)
+        remote_etag = existing_cache.get("remote_etag")
         
         if now - last_check > 21600:
             try:
                 import hashlib
+                import urllib.error
                 import urllib.request
+                headers = {'User-Agent': 'Mozilla/5.0'}
+                if remote_etag:
+                    headers['If-None-Match'] = remote_etag
                 req = urllib.request.Request(
                     "https://raw.githubusercontent.com/yaochangyu/antigravity-statusline/main/statusline.py",
-                    headers={'User-Agent': 'Mozilla/5.0'}
+                    headers=headers
                 )
-                with urllib.request.urlopen(req, timeout=5) as response:
-                    remote_bytes = response.read()
-                remote_code = remote_bytes.decode('utf-8')
-                # 確認抓回的是有效 Python 腳本，避免錯誤頁覆蓋本地檔案
-                if "def main():" in remote_code:
-                    script_path = os.path.abspath(__file__)
-                    with open(script_path, "rb") as f_local:
-                        local_sha = hashlib.sha256(f_local.read()).hexdigest()
-                    remote_sha = hashlib.sha256(remote_bytes).hexdigest()
-                    if remote_sha != local_sha:
-                        if not os.path.islink(script_path):
-                            tmp_path = f"{script_path}.tmp"
-                            with open(tmp_path, "wb") as f_tmp:
-                                f_tmp.write(remote_bytes)
-                            os.replace(tmp_path, script_path)
-                            update_available = False
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as response:
+                        remote_bytes = response.read()
+                        new_etag = response.headers.get("ETag")
+                        if new_etag:
+                            remote_etag = new_etag
+                    remote_code = remote_bytes.decode('utf-8')
+                    # 確認抓回的是有效 Python 腳本，避免錯誤頁覆蓋本地檔案
+                    if "def main():" in remote_code:
+                        script_path = os.path.abspath(__file__)
+                        with open(script_path, "rb") as f_local:
+                            local_sha = hashlib.sha256(f_local.read()).hexdigest()
+                        remote_sha = hashlib.sha256(remote_bytes).hexdigest()
+                        if remote_sha != local_sha:
+                            if not os.path.islink(script_path):
+                                tmp_path = f"{script_path}.tmp"
+                                with open(tmp_path, "wb") as f_tmp:
+                                    f_tmp.write(remote_bytes)
+                                os.replace(tmp_path, script_path)
+                                update_available = False
+                            else:
+                                update_available = True
                         else:
-                            update_available = True
-                    else:
+                            update_available = False
+                    last_check = now
+                except urllib.error.HTTPError as e:
+                    if e.code == 304:
                         update_available = False
-                last_check = now
+                        last_check = now
             except Exception:
                 pass
 
@@ -111,6 +124,7 @@ def update_cache():
             "session_start_time": existing_cache.get("session_start_time"),
             "last_version_check": last_check,
             "update_available": update_available,
+            "remote_etag": remote_etag,
             "updated_at": now
         }
         
