@@ -8,13 +8,14 @@ A customizable Python statusline script for `antigravity-cli` (and Claude Code e
 
 ## Features
 
-- **Directory & Git Status**: Displays the current directory name, the current branch, dirty status (`*`), and ahead/behind commits.
-- **Model-Aware Rate Limits**: Shows used quota percentages (`%`) and reset countdowns for 5-hour and Weekly limits with custom progress bars (consistent with Orca/Claude statusline, turning red when quota is exhausted).
+- **Directory, Git Status & Title**: Displays the full directory path, current branch, dirty status (`*`), ahead/behind commits (with a 10s `git status` timeout and fast `git rev-parse` fallback), and `conversation_title`.
+- **Model-Aware Rate Limits**: Shows the active model (with `plan_tier` when available), used quota percentages (`%`), and reset countdowns for 5-hour and Weekly limits with custom progress bars (consistent with Orca/Claude statusline, turning red when quota is exhausted).
   - Automatically adapts quotas based on the active model: Argon models (such as `Orchestrator (Argon)` or `Gemini 4 Argon`) do not have a 5-hour quota limit, so the 5h indicator is omitted and only `argon-wk` is displayed; standard `5h` and `wk` limits are shown for Gemini and 3P models.
 - **Usage Monitoring**: Shows today's and this month's token usage (`↑` input including cache, `↓` output) from `ccusage`, cached in the background. Hidden when `ccusage` is unavailable.
-- **Session Tokens**: Shows the current session's input (`↑`) and output (`↓`) tokens next to the context usage bar.
-- **Activity**: Shows the tool call count, artifact count, and step count from the session transcript.
-- **Session & Agent State**: Shows the session duration in minutes and the current agent state: `idle`, `working`, `tool_use`, `reviewing`, `authenticating`, `initializing`, or `error`, colored by state.
+- **Context, Session Tokens & Cache**: Shows context usage percentage and window size (e.g. `17%/1.0M`), an `⚠>200k` warning when exceeding 200k tokens, current session input (`↑`) and output (`↓`) tokens, plus offline cache hit rate (`cache:%`) computed from the session transcript.
+- **Activity**: Shows tool call count, artifact count, step count, and (when non-zero) compaction count (`Compact:`) and error count (`Err:`) from the session transcript.
+- **Session, Agent State & Environment**: Shows session duration in minutes, agent state (`idle`, `working`, `tool_use`, `reviewing`, `authenticating`, `initializing`, or `error`, colored by state), execution mode (`mode:`), `[sandbox]` indicator when enabled, subagent counts (`sub:`), and background `tasks:` count.
+- **Responsive Truncation**: Automatically truncates overly long lines based on `terminal_width` (ANSI- and CJK-aware) to prevent wrapping in narrow terminals.
 - **Active Skills**: Dynamically parses the session transcript to show the currently running skill (e.g. `write-yaochangyu-style`).
 - **Requirements for usage**: `today` / `month` need `ccusage` to be runnable with `npx --no-install ccusage`; without it they are hidden.
 - **ANSI Colors**: Consistent visual color schemes matching premium dark/gray themes.
@@ -58,15 +59,14 @@ python install.py
 
 By default, `antigravity-cli` reads its settings from `~/.gemini/antigravity-cli/settings.json`. To execute a custom statusline script, the `"statusLine"` block must be configured to point to `statusline.py`.
 
-The installation script automatically configures this for you. If you wish to configure it manually, add the following to your `settings.json`. You can also enable automatic updates by adding `"autoUpdate": true` inside `"statusLine"` block (this will automatically overwrite the copy in config folder when a new version is detected, preserving symlinks for developers):
+The installation script automatically configures this for you. If you wish to configure it manually, add the following to your `settings.json` (automatic updates are built into `statusline.py` itself, so no extra `autoUpdate` flag is required):
 
 ```json
 {
   "statusLine": {
     "type": "command",
     "command": "python ~/.gemini/antigravity-cli/scratch/statusline.py",
-    "enabled": true,
-    "autoUpdate": true
+    "enabled": true
   }
 }
 ```
@@ -77,11 +77,14 @@ The installation script automatically configures this for you. If you wish to co
 
 ## Update
 
-The script features a background, non-blocking check that runs every 24 hours. If a new version is available on GitHub, an indicator badge `(🌟Update Available)` will be displayed on your statusline next to the session duration.
+The script features a background, non-blocking auto-update check that runs every **6 hours** against GitHub `main` using **HTTP `ETag` (`If-None-Match`) + `SHA-256`**:
+
+- If the remote file is unchanged, GitHub returns `304 Not Modified` without re-downloading `statusline.py`.
+- If a new version is detected and your installed `statusline.py` is a regular file, it atomically replaces itself in the background; if it is a symlink (developer workspace), it skips overwriting and displays `(🌟Update Available)` next to the session duration.
 
 ### 1. Upgrade from Older Versions / Remote Update (No git clone needed, Recommended)
 
-If you have an older version installed (before the `autoUpdate` mechanism was introduced), or do not wish to clone the repository, run the following one-line Python command directly. It downloads the latest `statusline.py` from GitHub and overwrites your local installation while keeping your existing `settings.json` intact:
+If you have an older version installed (before built-in ETag/SHA-256 auto-update was introduced), or do not wish to clone the repository, run the following one-line Python command directly. It downloads the latest `statusline.py` from GitHub and overwrites your local installation while keeping your existing `settings.json` intact:
 
 ```bash
 python -c "import urllib.request; exec(urllib.request.urlopen('https://raw.githubusercontent.com/yaochangyu/antigravity-statusline/main/update.py').read())"
@@ -89,7 +92,6 @@ python -c "import urllib.request; exec(urllib.request.urlopen('https://raw.githu
 
 > [!TIP]
 > - On Linux / macOS / WSL systems where the default command is `python3`, replace the beginning with `python3 -c ...`.
-> - To enable automatic background updates in the future, ensure `"autoUpdate": true` is added inside the `"statusLine"` block in your `settings.json`.
 
 ### 2. AI Agent Update Prompt
 
@@ -97,7 +99,6 @@ If you are using an AI coding assistant (like Antigravity or Claude Code), you c
 
 > Please update antigravity-statusline to the latest version by running this remote Python update script:
 > `python -c "import urllib.request; exec(urllib.request.urlopen('https://raw.githubusercontent.com/yaochangyu/antigravity-statusline/main/update.py').read())"`
-> Also verify that `"autoUpdate": true` is enabled in my `~/.gemini/antigravity-cli/settings.json` file.
 
 ### 3. Local Update (For Developers with a cloned repository)
 If you previously cloned the repository, simply pull the latest changes and run the updater:

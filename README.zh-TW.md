@@ -8,13 +8,14 @@
 
 ## 功能特色
 
-- **目錄與 Git 狀態**：顯示當前目錄名稱、分支、變動狀態 (`*`)，以及領先/落後 (ahead/behind) 的 commit 數量。
-- **智慧模型額度辨識**：以彩色進度條顯示 API 額度損耗使用量百分比（`%`）與重置倒數（與 Orca / Claude statusline 一致，額度用盡時轉為紅色警示）。
+- **目錄、Git 狀態與對話標題**：顯示完整目錄路徑、當前分支、變動狀態 (`*`) 與領先/落後 commit 數（`git status` 逾時 10 秒時自動改用 `git rev-parse` 快速取回分支名），並於提供時顯示 `conversation_title`。
+- **智慧模型額度辨識**：顯示當前模型（含 `plan_tier` 方案層級）、API 額度使用百分比（`%`）與重置倒數彩色進度條（額度用盡時轉為紅色警示）。
   - 自動依當前模型切換配額欄位：使用 Argon 模型（如 `Orchestrator (Argon)`、`Gemini 4 Argon`）時，因其無 5 小時配額限制，會自動隱藏 5h 項目並僅顯示每週額度 `argon-wk`；使用一般 Gemini 或第三方模型則顯示標準的 `5h` 與 `wk`。
 - **用量監控**：顯示今日與本月的 token 用量（`↑` 輸入含快取、`↓` 輸出），透過 `ccusage` 取得並在背景快取；`ccusage` 無法執行時隱藏。
-- **Session Token**：在 context 使用率旁顯示當前 Session 的輸入（`↑`）與輸出（`↓`）token。
-- **活動**：顯示工具呼叫數、Artifacts 數與步驟數（來自 Session 對話紀錄）。
-- **Session 與 Agent 狀態**：顯示 Session 持續的分鐘數，以及目前的 Agent 狀態：`idle`、`working`、`tool_use`、`reviewing`、`authenticating`、`initializing` 或 `error`，依狀態上色。
+- **Context、Session Token 與快取命中率**：顯示 context 使用率與容量上限（如 `17%/1.0M`）、超過 200k 時的 `⚠>200k` 警示、當前 Session 輸入（`↑`）與輸出（`↓`）token，以及由對話紀錄離線計算的快取命中率（`cache:%`）。
+- **活動統計**：顯示工具呼叫數、Artifacts 數、步驟數，以及非 0 時顯示壓縮次數（`Compact:`）與錯誤次數（`Err:`）。
+- **Session、Agent 狀態與環境**：顯示 Session 持續分鐘數、Agent 狀態（`idle`、`working`、`tool_use`、`reviewing`、`authenticating`、`initializing` 或 `error`，依狀態上色）、執行模式（`mode:`）、啟用沙盒時的 `[sandbox]` 標記、子代理數量（`sub:`）與背景任務數（`tasks:`）。
+- **終端寬度自動截斷**：依 `terminal_width` 智慧截斷過長行（支援 ANSI 色碼與全形字元寬度），避免窄視窗折行跑版。
 - **真實技能偵測**：動態解析對話紀錄 (Transcript)，僅在載入真實技能（如 `write-yaochangyu-style`）時顯示。
 - **用量需求**：`today` / `month` 需要能以 `npx --no-install ccusage` 執行 ccusage，否則隱藏該欄位。
 - **自訂 ANSI 配色**：與 premium 暗色/灰色主題一致的精緻終端機配色。
@@ -58,15 +59,14 @@ python install.py
 
 預設情況下，`antigravity-cli` 會讀取 `~/.gemini/antigravity-cli/settings.json` 的設定檔。若要套用自訂的 statusline，必須在設定檔中的 `"statusLine"` 區塊配置執行路徑。
 
-本專案的 `install.py` 安裝腳本會**自動為您修改此配置**。若您希望手動設定，請在您的 `settings.json` 中加入以下屬性。您也可以透過在 `"statusLine"` 區塊中添加 `"autoUpdate": true` 來啟用自動更新功能（這會在偵測到新版本時自動下載並覆蓋實體檔案，同時也會保護開發者的軟連結不受影響）：
+本專案的 `install.py` 安裝腳本會**自動為您修改此配置**。若您希望手動設定，請在您的 `settings.json` 中加入以下屬性（自動更新已直接內建於 `statusline.py`，無須額外設定 `autoUpdate` 欄位）：
 
 ```json
 {
   "statusLine": {
     "type": "command",
     "command": "python ~/.gemini/antigravity-cli/scratch/statusline.py",
-    "enabled": true,
-    "autoUpdate": true
+    "enabled": true
   }
 }
 ```
@@ -77,11 +77,14 @@ python install.py
 
 ## 更新腳本
 
-地位列腳本具備背景非阻塞式的自動檢查機制，每 24 小時會自動在背景偵測 GitHub 上是否有新版本。如果有可用更新，將在您的地位列 session 時間旁亮起 `(🌟Update Available)` 提示徽章。
+地位列腳本具備背景非阻塞式的自動更新機制，每 **6 小時**會透過 **HTTP `ETag`（`If-None-Match`）+ `SHA-256`** 比對 GitHub `main` 分支：
+
+- 遠端檔案未異動時會收到 `304 Not Modified`，不會重複下載檔案。
+- 偵測到新版本且本地為一般安裝檔時，會在背景原子覆蓋 `statusline.py`；若為軟連結（symlink，開發者工作區）則不覆蓋，改於 session 時間旁顯示 `(🌟Update Available)`。
 
 ### 1. 舊版升級 / 遠端一鍵更新（無須 git clone，推薦）
 
-如果您先前已安裝過舊版本（當時尚未具備 `autoUpdate` 自動更新機制），或者不想 clone 儲存庫，可以直接執行以下單行 Python 指令。它會從 GitHub 下載最新版的 `statusline.py` 覆蓋本機安裝，並保留現有的 `settings.json` 配置：
+如果您先前已安裝過舊版本（當時尚未具備 ETag / SHA-256 自動更新機制），或者不想 clone 儲存庫，可以直接執行以下單行 Python 指令。它會從 GitHub 下載最新版的 `statusline.py` 覆蓋本機安裝，並保留現有的 `settings.json` 配置：
 
 ```bash
 python -c "import urllib.request; exec(urllib.request.urlopen('https://raw.githubusercontent.com/yaochangyu/antigravity-statusline/main/update.py').read())"
@@ -89,7 +92,6 @@ python -c "import urllib.request; exec(urllib.request.urlopen('https://raw.githu
 
 > [!TIP]
 > - 在 Linux / macOS / WSL 環境中，若預設指令為 `python3`，請將開頭改為 `python3 -c ...`。
-> - 若希望未來自動接收更新，請確保 `~/.gemini/antigravity-cli/settings.json` 的 `"statusLine"` 區塊內已加入 `"autoUpdate": true`。
 
 ### 2. AI Agent 一鍵更新提示詞 (Prompt)
 
@@ -97,7 +99,6 @@ python -c "import urllib.request; exec(urllib.request.urlopen('https://raw.githu
 
 > 請幫我更新 antigravity-statusline 到最新版，直接執行遠端更新腳本：
 > `python -c "import urllib.request; exec(urllib.request.urlopen('https://raw.githubusercontent.com/yaochangyu/antigravity-statusline/main/update.py').read())"`
-> 並確保我 `settings.json` 內的 `statusLine` 區塊已設定 `"autoUpdate": true`。
 
 ### 3. 本地更新（適用於已有 clone 儲存庫的開發者）
 若您先前已 clone 本儲存庫，在目錄中拉取最新代碼並執行更新腳本即可：
