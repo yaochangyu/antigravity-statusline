@@ -67,47 +67,39 @@ def update_cache():
             except:
                 pass
 
-        # 檢查更新 (每 24 小時一次)
+        # 檢查更新 (每 6 小時一次，以 SHA-256 比對遠端內容)
         now = time.time()
         last_check = existing_cache.get("last_version_check", 0)
         update_available = existing_cache.get("update_available", False)
         
-        if now - last_check > 86400:
+        if now - last_check > 21600:
             try:
+                import hashlib
                 import urllib.request
-                import re
                 req = urllib.request.Request(
                     "https://raw.githubusercontent.com/yaochangyu/antigravity-statusline/main/statusline.py",
                     headers={'User-Agent': 'Mozilla/5.0'}
                 )
-                with urllib.request.urlopen(req, timeout=3) as response:
-                    remote_code = response.read().decode('utf-8')
-                    m = re.search(r'VERSION\s*=\s*["\']([^"\']+)["\']', remote_code)
-                    if m:
-                        remote_ver = m.group(1)
-                        if remote_ver != VERSION:
-                            update_available = True
-                            
-                            # 檢查 settings.json 中的 autoUpdate 設定
-                            auto_update = False
-                            try:
-                                settings_path = os.path.join(BASE_DIR, "settings.json")
-                                if os.path.exists(settings_path):
-                                    with open(settings_path, 'r') as f_set:
-                                        settings_data = json.load(f_set)
-                                        auto_update = settings_data.get("statusLine", {}).get("autoUpdate", False)
-                            except Exception:
-                                pass
-                                
-                            if auto_update:
-                                script_path = os.path.abspath(__file__)
-                                # 若非軟連結才自動覆蓋，保護開發者工作區
-                                if not os.path.islink(script_path):
-                                    with open(script_path, "w", encoding="utf-8") as f_self:
-                                        f_self.write(remote_code)
-                                    update_available = False
-                        else:
+                with urllib.request.urlopen(req, timeout=5) as response:
+                    remote_bytes = response.read()
+                remote_code = remote_bytes.decode('utf-8')
+                # 確認抓回的是有效 Python 腳本，避免錯誤頁覆蓋本地檔案
+                if "def main():" in remote_code:
+                    script_path = os.path.abspath(__file__)
+                    with open(script_path, "rb") as f_local:
+                        local_sha = hashlib.sha256(f_local.read()).hexdigest()
+                    remote_sha = hashlib.sha256(remote_bytes).hexdigest()
+                    if remote_sha != local_sha:
+                        if not os.path.islink(script_path):
+                            tmp_path = f"{script_path}.tmp"
+                            with open(tmp_path, "wb") as f_tmp:
+                                f_tmp.write(remote_bytes)
+                            os.replace(tmp_path, script_path)
                             update_available = False
+                        else:
+                            update_available = True
+                    else:
+                        update_available = False
                 last_check = now
             except Exception:
                 pass
