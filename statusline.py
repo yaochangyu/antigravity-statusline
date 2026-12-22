@@ -147,16 +147,34 @@ def read_cache():
     except:
         return {}
 
+def _get_git_branch_fallback(cwd, use_shell):
+    """git status 超時時，改用 rev-parse 快速取回分支名稱（不含 dirty / ahead / behind）。"""
+    try:
+        res = subprocess.run(
+            ["git", "--no-optional-locks", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, timeout=2, shell=use_shell
+        )
+        if res.returncode == 0:
+            branch = res.stdout.strip()
+            if branch:
+                return f"\033[2mbranch:\033[0m\033[36m{branch}\033[0m"
+    except Exception:
+        pass
+    return ""
+
 def get_git_status_str(cwd):
     if not cwd or not os.path.exists(cwd):
         return ""
     try:
         use_shell = (os.name == 'nt')
         # Optimized: run a single git status command to get branch, ahead/behind and dirty status in one process spawn
-        status_res = subprocess.run(
-            ["git", "--no-optional-locks", "-C", cwd, "status", "-b", "--porcelain"],
-            capture_output=True, text=True, timeout=1, shell=use_shell
-        )
+        try:
+            status_res = subprocess.run(
+                ["git", "--no-optional-locks", "-C", cwd, "status", "-b", "--porcelain"],
+                capture_output=True, text=True, timeout=10, shell=use_shell
+            )
+        except subprocess.TimeoutExpired:
+            return _get_git_branch_fallback(cwd, use_shell)
         if status_res.returncode != 0:
             return ""
             
