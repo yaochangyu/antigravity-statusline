@@ -16,14 +16,50 @@ VERSION = "1.0.5"
 CACHE_TTL = 30  # 30 seconds
 EXTRA_LIMIT = 20.00  # 預設額外限額為 $20.00 美元
 
+def setup_io():
+    """Windows 終端啟用 ANSI 跳脫序列（不呼叫 cmd.exe），並確保 stdin/stdout/stderr 皆以 UTF-8 處理。"""
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            for handle_id in (-11, -12):  # STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+                h = kernel32.GetStdHandle(handle_id)
+                mode = ctypes.c_uint32()
+                if kernel32.GetConsoleMode(h, ctypes.byref(mode)):
+                    kernel32.SetConsoleMode(h, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        except Exception:
+            pass
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+def _subproc_kwargs(shell=False):
+    kwargs = {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "shell": shell,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return kwargs
+
 def get_ccusage_usage(kind, period):
     """回傳 {"in": 輸入 token, "out": 輸出 token}；ccusage 失敗時回傳 None。
 
     輸入 = inputTokens + cacheCreationTokens + cacheReadTokens，輸出 = outputTokens。
     """
+    import shutil
+    npx_bin = shutil.which("npx.cmd" if os.name == "nt" else "npx")
+    if not npx_bin:
+        return None
     try:
-        res = subprocess.run(["npx", "--no-install", "ccusage", kind, "--json"],
-                             capture_output=True, text=True, timeout=10, shell=(os.name == 'nt'))
+        res = subprocess.run([npx_bin, "--no-install", "ccusage", kind, "--json"],
+                             timeout=10, **_subproc_kwargs(shell=False))
         if res.returncode != 0:
             return None
         payload = json.loads(res.stdout)
@@ -49,7 +85,7 @@ def update_cache():
 
     try:
         os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
-        with open(LOCK_FILE, "w") as f:
+        with open(LOCK_FILE, "w", encoding="utf-8") as f:
             f.write(str(os.getpid()))
     except:
         pass
@@ -64,7 +100,7 @@ def update_cache():
         existing_cache = {}
         if os.path.exists(CACHE_FILE):
             try:
-                with open(CACHE_FILE, "r") as f:
+                with open(CACHE_FILE, "r", encoding="utf-8") as f:
                     existing_cache = json.load(f)
             except:
                 pass
@@ -131,12 +167,12 @@ def update_cache():
         }
         
         os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
-        with open(CACHE_FILE, "w") as f:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump(cache_data, f)
             
     except Exception as e:
         error_log = os.path.join(BASE_DIR, "scratch", "statusline_update_error.txt")
-        with open(error_log, "w") as f:
+        with open(error_log, "w", encoding="utf-8") as f:
             f.write(str(e))
     finally:
         # 清除 Lock 檔
@@ -150,17 +186,17 @@ def read_cache():
     if not os.path.exists(CACHE_FILE):
         return {}
     try:
-        with open(CACHE_FILE, "r") as f:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
     except:
         return {}
 
-def _get_git_branch_fallback(cwd, use_shell):
+def _get_git_branch_fallback(cwd):
     """git status 超時時，改用 rev-parse 快速取回分支名稱（不含 dirty / ahead / behind）。"""
     try:
         res = subprocess.run(
             ["git", "--no-optional-locks", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True, text=True, timeout=1, shell=use_shell
+            timeout=1, **_subproc_kwargs(shell=False)
         )
         if res.returncode == 0:
             branch = res.stdout.strip()
@@ -193,15 +229,14 @@ def get_git_status_str(cwd):
 
     result = ""
     try:
-        use_shell = (os.name == 'nt')
         # Optimized: run a single git status command to get branch, ahead/behind and dirty status in one process spawn
         try:
             status_res = subprocess.run(
                 ["git", "--no-optional-locks", "-C", cwd, "status", "-b", "--porcelain"],
-                capture_output=True, text=True, timeout=3, shell=use_shell
+                timeout=3, **_subproc_kwargs(shell=False)
             )
         except subprocess.TimeoutExpired:
-            result = _get_git_branch_fallback(cwd, use_shell)
+            result = _get_git_branch_fallback(cwd)
             _write_git_cache(norm_cwd, result)
             return result
         if status_res.returncode != 0:
@@ -355,15 +390,8 @@ def parse_transcript(transcript_path):
     last_prompt = "none"
     active_skill = None
     
-    if transcript_path and not os.path.exists(transcript_path):
-        norm_path = transcript_path.replace("\\", "/")
-        if "antigravity" in norm_path and "antigravity-cli" not in norm_path:
-            alt_norm = norm_path.replace("/antigravity/", "/antigravity-cli/")
-            alt_path = os.path.normpath(alt_norm)
-            if os.path.exists(alt_path):
-                transcript_path = alt_path
-                
-    if not transcript_path or not os.path.exists(transcript_path):
+    transcript_path = resolve_transcript(transcript_path)
+    if not transcript_path:
         return tool_calls, steps, last_prompt, active_skill
         
     try:
@@ -371,7 +399,7 @@ def parse_transcript(transcript_path):
         skill_re = re.compile(r"<SKILL>The user has explicitly invoked the \(([^)]+)\) skill")
         html_re = re.compile(r'<[^>]+>')
         
-        with open(transcript_path, "r", errors="ignore") as f:
+        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 if not line.startswith('{'):
                     continue
@@ -440,7 +468,7 @@ def parse_usage(transcript_path):
     if not path:
         return usage
     try:
-        with open(path, "r", errors="ignore") as f:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 if not line.startswith("{"):
                     continue
@@ -465,6 +493,7 @@ def parse_usage(transcript_path):
     return usage
 
 def main():
+    setup_io()
     if len(sys.argv) > 1 and sys.argv[1] == "--update-cache":
         update_cache()
         return
@@ -473,21 +502,23 @@ def main():
     stdin_data = {}
     try:
         if not sys.stdin.isatty():
-            raw_stdin = sys.stdin.read()
+            raw_stdin = sys.stdin.buffer.read().decode("utf-8", errors="replace")
             if raw_stdin.strip():
                 stdin_data = json.loads(raw_stdin)
-                with open(LAST_STDIN, "w") as f:
-                    json.dump(stdin_data, f, indent=2)
+                os.makedirs(os.path.dirname(LAST_STDIN), exist_ok=True)
+                with open(LAST_STDIN, "w", encoding="utf-8") as f:
+                    json.dump(stdin_data, f, indent=2, ensure_ascii=False)
         else:
             if os.name != 'nt':
                 import select
                 # Use 0.0 timeout instead of 0.1 to avoid blocking when run interactively
                 if select.select([sys.stdin], [], [], 0.0)[0]:
-                    raw_stdin = sys.stdin.read()
+                    raw_stdin = sys.stdin.buffer.read().decode("utf-8", errors="replace")
                     if raw_stdin.strip():
                         stdin_data = json.loads(raw_stdin)
-                        with open(LAST_STDIN, "w") as f:
-                            json.dump(stdin_data, f, indent=2)
+                        os.makedirs(os.path.dirname(LAST_STDIN), exist_ok=True)
+                        with open(LAST_STDIN, "w", encoding="utf-8") as f:
+                            json.dump(stdin_data, f, indent=2, ensure_ascii=False)
     except Exception:
         pass
 
@@ -516,7 +547,8 @@ def main():
         cache["session_id"] = session_id
         cache["session_start_time"] = session_start_time
         try:
-            with open(CACHE_FILE, "w") as f:
+            os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
+            with open(CACHE_FILE, "w", encoding="utf-8") as f:
                 json.dump(cache, f)
         except:
             pass
@@ -525,12 +557,18 @@ def main():
         # 搶先更新快取中的 updated_at，防止 30 秒內其他調用重複觸發 update
         cache["updated_at"] = time.time()
         try:
-            with open(CACHE_FILE, "w") as f:
+            os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
+            with open(CACHE_FILE, "w", encoding="utf-8") as f:
                 json.dump(cache, f)
         except:
             pass
         script_path = os.path.abspath(__file__)
-        subprocess.Popen([sys.executable, script_path, "--update-cache"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        popen_kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
+        else:
+            popen_kwargs["start_new_session"] = True
+        subprocess.Popen([sys.executable, script_path, "--update-cache"], **popen_kwargs)
 
     # 3. 取得各行內容
     cwd = stdin_data.get("cwd") or os.getcwd()
