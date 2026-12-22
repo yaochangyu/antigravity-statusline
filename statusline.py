@@ -328,6 +328,52 @@ def parse_transcript(transcript_path):
         last_prompt = last_prompt[:15] + "..."
     return tool_calls, steps, last_prompt, active_skill
 
+DONE_SUB_STATUSES = ("completed", "done", "failed", "error", "killed")
+
+def resolve_transcript(transcript_path):
+    """回傳可讀的 transcript 路徑；找不到時回傳 None（沿用 parse_transcript 的 antigravity → antigravity-cli 改寫）。"""
+    if not transcript_path:
+        return None
+    if os.path.exists(transcript_path):
+        return transcript_path
+    norm_path = transcript_path.replace("\\", "/")
+    if "antigravity" in norm_path and "antigravity-cli" not in norm_path:
+        alt_path = os.path.normpath(norm_path.replace("/antigravity/", "/antigravity-cli/"))
+        if os.path.exists(alt_path):
+            return alt_path
+    return None
+
+def parse_usage(transcript_path):
+    """離線統計本對話 transcript.jsonl 的 token、快取命中、壓縮與錯誤次數（不需 agy 執行中）。"""
+    usage = {"in_tok": 0, "out_tok": 0, "cache_read": 0, "compactions": 0, "errors": 0}
+    path = resolve_transcript(transcript_path)
+    if not path:
+        return usage
+    try:
+        with open(path, "r", errors="ignore") as f:
+            for line in f:
+                if not line.startswith("{"):
+                    continue
+                # 預先過濾：只解析可能含統計欄位的行
+                if not ('"input_tokens"' in line or "CHECKPOINT" in line or "ERROR_MESSAGE" in line):
+                    continue
+                try:
+                    data = json.loads(line)
+                except Exception:
+                    continue
+                if "input_tokens" in data:
+                    usage["in_tok"] += int(data.get("input_tokens") or 0)
+                    usage["out_tok"] += int(data.get("output_tokens") or 0)
+                    usage["cache_read"] += int(data.get("cache_read_tokens") or 0)
+                t = data.get("type")
+                if t == "CHECKPOINT":
+                    usage["compactions"] += 1
+                elif t == "ERROR_MESSAGE":
+                    usage["errors"] += 1
+    except Exception:
+        pass
+    return usage
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--update-cache":
         update_cache()
@@ -464,7 +510,8 @@ def main():
     # --- 第三行 ---
     transcript_path = stdin_data.get("transcript_path", "")
     tool_calls, steps, last_prompt, active_skill = parse_transcript(transcript_path)
-    
+    usage = parse_usage(transcript_path)
+
     # Context 百分比
     ctx_win = stdin_data.get("context_window", {})
     ctx_pct_val = ctx_win.get("used_percentage", 0.0) / 100.0 if isinstance(ctx_win, dict) else 0.0
@@ -475,17 +522,24 @@ def main():
     tok_in = format_tokens(ctx_win.get("total_input_tokens")) if isinstance(ctx_win, dict) else "0"
     tok_out = format_tokens(ctx_win.get("total_output_tokens")) if isinstance(ctx_win, dict) else "0"
     f_tokens = f"\033[2mtokens:\033[0m\033[33m↑{tok_in} ↓{tok_out}\033[0m"
+    # 快取命中率 = 快取讀取 / (快取讀取 + 新輸入)，與 usage-monitor 截圖的算法一致
+    cache_total = usage["in_tok"] + usage["cache_read"]
+    if cache_total:
+        f_tokens += f" \033[2mcache:\033[0m\033[32m{usage['cache_read'] * 100 // cache_total}%\033[0m"
     
     artifact_count = stdin_data.get("artifact_count", 0)
     
     # 格式化輸出，加上漂亮的 ANSI 顏色
     dir_name = os.path.normpath(cwd)  # 完整路徑
-    f_line1 = f"\033[2mdir:\033[0m\033[36m{dir_name}\033[0m" + (f"  {line1}" if line1 else "")
+    title = str(stdin_data.get("conversation_title") or "")[:40]
+    f_title = f" \033[2m|\033[0m \033[35m{title}\033[0m" if title else ""
+    f_line1 = f"\033[2mdir:\033[0m\033[36m{dir_name}\033[0m" + (f"  {line1}" if line1 else "") + f_title
     
     star_5h = "*" if rem_5h < 1.0 else ""
     star_wk = "*" if rem_wk < 1.0 else ""
     
-    f_model = f"\033[2mModel:\033[0m \033[36m{model_name}\033[0m"
+    plan_tier = stdin_data.get("plan_tier")
+    f_model = f"\033[2mModel:\033[0m \033[36m{model_name}\033[0m" + (f" \033[2m({plan_tier})\033[0m" if plan_tier else "")
     if is_argon:
         # Argon 沒有 5h 配額限制，僅顯示每週額度 (argon-wk)
         f_quota = f"\033[2margon-wk:\033[0m{bar_wk}{pct_wk_str}{star_wk}\033[2m({time_wk})\033[0m"
@@ -507,18 +561,34 @@ def main():
     state_color = state_colors.get(agent_state, "37")
     f_state = f"\033[{state_color}m{agent_state}\033[0m"
     
+    # 子代理（stdin subagents）：總數與執行中數量
+    subs = stdin_data.get("subagents")
+    if not isinstance(subs, list):
+        subs = []
+    running_subs = sum(1 for s in subs if isinstance(s, dict) and str(s.get("status", "")).lower() not in DONE_SUB_STATUSES)
+    f_subs = ""
+    if subs:
+        f_subs = f"\033[2msub:\033[0m\033[35m{len(subs)}\033[0m" + (f" \033[33m(running {running_subs})\033[0m" if running_subs else "")
+    subs_seg = f" \033[2m|\033[0m {f_subs}" if f_subs else ""
+
     update_available = cache.get("update_available", False)
     f_session = f"\033[2msession:\033[0m\033[32m{session_mins}m\033[0m"
     if update_available:
         f_session += " \033[33;1m(🌟Update Available)\033[0m"
-    
+
     usage_part = " ".join(x for x in (f_today, f_month) if x)
     usage_seg = f" {usage_part}" if usage_part else ""
-    line2 = f"  {f_model} \033[2m|\033[0m {f_quota}{usage_seg} \033[2m|\033[0m {f_state} \033[2m|\033[0m {f_session}"
+    line2 = f"  {f_model} \033[2m|\033[0m {f_quota}{usage_seg} \033[2m|\033[0m {f_state}{subs_seg} \033[2m|\033[0m {f_session}"
     
     # --- 第三行 ---
     f_ctx = f"\033[2mctx:\033[0m{bar_ctx}{pct_ctx_str}"
+    if stdin_data.get("exceeds_200k_tokens"):
+        f_ctx += " \033[31;1m⚠>200k\033[0m"
     f_stats = f"\033[2mTools:\033[0m\033[35m{tool_calls}\033[0m \033[2m| Artifacts:\033[0m\033[35m{artifact_count}\033[0m \033[2m| Steps:\033[0m\033[35m{steps}\033[0m"
+    if usage["compactions"]:
+        f_stats += f" \033[2m| Compact:\033[0m\033[35m{usage['compactions']}\033[0m"
+    if usage["errors"]:
+        f_stats += f" \033[2m| Err:\033[0m\033[31m{usage['errors']}\033[0m"
 
     if active_skill:
         f_skill = f"\033[2mskill:\033[0m\033[36m{active_skill}\033[0m"
