@@ -10,6 +10,8 @@ BASE_DIR = os.path.join(HOME_DIR, ".gemini", "antigravity-cli")
 CACHE_FILE = os.path.join(BASE_DIR, "scratch", "statusline_cache.json")
 LAST_STDIN = os.path.join(BASE_DIR, "scratch", "last_stdin.json")
 LOCK_FILE = os.path.join(BASE_DIR, "scratch", "statusline.lock")
+GIT_CACHE_FILE = os.path.join(BASE_DIR, "scratch", "git_status_cache.json")
+GIT_CACHE_TTL = 5  # seconds
 VERSION = "1.0.5"
 CACHE_TTL = 30  # 30 seconds
 EXTRA_LIMIT = 20.00  # 預設額外限額為 $20.00 美元
@@ -158,7 +160,7 @@ def _get_git_branch_fallback(cwd, use_shell):
     try:
         res = subprocess.run(
             ["git", "--no-optional-locks", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True, text=True, timeout=2, shell=use_shell
+            capture_output=True, text=True, timeout=1, shell=use_shell
         )
         if res.returncode == 0:
             branch = res.stdout.strip()
@@ -168,28 +170,52 @@ def _get_git_branch_fallback(cwd, use_shell):
         pass
     return ""
 
+def _write_git_cache(norm_cwd, value):
+    try:
+        os.makedirs(os.path.dirname(GIT_CACHE_FILE), exist_ok=True)
+        with open(GIT_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"cwd": norm_cwd, "ts": time.time(), "value": value}, f)
+    except Exception:
+        pass
+
 def get_git_status_str(cwd):
     if not cwd or not os.path.exists(cwd):
         return ""
+    norm_cwd = os.path.normpath(cwd)
+    try:
+        if os.path.exists(GIT_CACHE_FILE):
+            with open(GIT_CACHE_FILE, "r", encoding="utf-8") as f:
+                gc = json.load(f)
+            if isinstance(gc, dict) and gc.get("cwd") == norm_cwd and (time.time() - float(gc.get("ts", 0))) < GIT_CACHE_TTL:
+                return gc.get("value", "")
+    except Exception:
+        pass
+
+    result = ""
     try:
         use_shell = (os.name == 'nt')
         # Optimized: run a single git status command to get branch, ahead/behind and dirty status in one process spawn
         try:
             status_res = subprocess.run(
                 ["git", "--no-optional-locks", "-C", cwd, "status", "-b", "--porcelain"],
-                capture_output=True, text=True, timeout=10, shell=use_shell
+                capture_output=True, text=True, timeout=3, shell=use_shell
             )
         except subprocess.TimeoutExpired:
-            return _get_git_branch_fallback(cwd, use_shell)
+            result = _get_git_branch_fallback(cwd, use_shell)
+            _write_git_cache(norm_cwd, result)
+            return result
         if status_res.returncode != 0:
+            _write_git_cache(norm_cwd, "")
             return ""
             
         lines = status_res.stdout.strip().splitlines()
         if not lines:
+            _write_git_cache(norm_cwd, "")
             return ""
             
         first_line = lines[0]
         if not first_line.startswith("##"):
+            _write_git_cache(norm_cwd, "")
             return ""
             
         status_part = first_line[2:].strip()
@@ -226,7 +252,9 @@ def get_git_status_str(cwd):
         if ab_parts:
             ahead_behind = " \033[2m|\033[0m " + " ".join(ab_parts)
             
-        return f"\033[2mbranch:\033[0m\033[36m{branch}\033[0m{dirty_str}{ahead_behind}"
+        result = f"\033[2mbranch:\033[0m\033[36m{branch}\033[0m{dirty_str}{ahead_behind}"
+        _write_git_cache(norm_cwd, result)
+        return result
     except Exception:
         pass
     return ""

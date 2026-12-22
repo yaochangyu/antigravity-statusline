@@ -8,7 +8,7 @@ A customizable Python statusline script for `antigravity-cli` (and Claude Code e
 
 ## Features
 
-- **Directory, Git Status & Title**: Displays the full directory path, current branch, dirty status (`*`), ahead/behind commits (with a 10s `git status` timeout and fast `git rev-parse` fallback), and `conversation_title`.
+- **Directory, Git Status & Title**: Displays the full directory path, current branch, dirty status (`*`), ahead/behind commits (with a 3s `git status` timeout, 1s `git rev-parse` fallback, and 5s result cache), and `conversation_title`.
 - **Model-Aware Rate Limits**: Shows the active model (with `plan_tier` when available), used quota percentages (`%`), and reset countdowns for 5-hour and Weekly limits with custom progress bars (consistent with Orca/Claude statusline, turning red when quota is exhausted).
   - Automatically adapts quotas based on the active model: Argon models (such as `Orchestrator (Argon)` or `Gemini 4 Argon`) do not have a 5-hour quota limit, so the 5h indicator is omitted and only `argon-wk` is displayed; standard `5h` and `wk` limits are shown for Gemini and 3P models.
 - **Usage Monitoring**: Shows today's and this month's token usage (`↑` input including cache, `↓` output) from `ccusage`, cached in the background. Hidden when `ccusage` is unavailable.
