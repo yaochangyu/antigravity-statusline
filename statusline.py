@@ -271,6 +271,44 @@ def format_tokens(n):
         return f"{n / 1_000:.1f}k"
     return str(n)
 
+def truncate_ansi_line(line, max_width):
+    """依終端顯示寬度安全截斷含 ANSI 色碼的字串，避免折行跑版。"""
+    if not max_width or max_width < 20:
+        return line
+    import unicodedata
+    out = []
+    width = 0
+    i = 0
+    n = len(line)
+    # 先快速檢查純文字上限是否可能超過，但因含 ANSI 碼，直接單趟掃描
+    limit = max_width - 3
+    truncated = False
+    saved_prefix = []
+    saved_width = 0
+    while i < n:
+        if line[i] == "\033" and i + 1 < n and line[i + 1] == "[":
+            end = line.find("m", i + 2)
+            if end != -1:
+                seq = line[i : end + 1]
+                out.append(seq)
+                i = end + 1
+                continue
+        ch = line[i]
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if width + cw > limit and not saved_prefix:
+            saved_prefix = list(out)
+            saved_width = width
+        if width + cw > max_width:
+            truncated = True
+            break
+        out.append(ch)
+        width += cw
+        i += 1
+    if not truncated:
+        return line
+    prefix = "".join(saved_prefix) if saved_prefix else "".join(out)
+    return f"{prefix}\033[0m..."
+
 def f_usage(label, usage):
     """today / month 的 token 用量；查不到資料時回傳空字串（隱藏）。"""
     if not isinstance(usage, dict):
@@ -578,16 +616,28 @@ def main():
     }
     state_color = state_colors.get(agent_state, "37")
     f_state = f"\033[{state_color}m{agent_state}\033[0m"
+    cycle_mode = str(stdin_data.get("cycle_mode") or "").strip()
+    if cycle_mode:
+        f_state += f" \033[2m|\033[0m \033[2mmode:\033[0m\033[36m{cycle_mode}\033[0m"
+    sandbox_data = stdin_data.get("sandbox")
+    if isinstance(sandbox_data, dict) and sandbox_data.get("enabled"):
+        f_state += " \033[33m[sandbox]\033[0m"
     
-    # 子代理（stdin subagents）：總數與執行中數量
+    # 子代理（stdin subagents）與背景任務（task_count）
     subs = stdin_data.get("subagents")
     if not isinstance(subs, list):
         subs = []
     running_subs = sum(1 for s in subs if isinstance(s, dict) and str(s.get("status", "")).lower() not in DONE_SUB_STATUSES)
-    f_subs = ""
+    extra_parts = []
     if subs:
-        f_subs = f"\033[2msub:\033[0m\033[35m{len(subs)}\033[0m" + (f" \033[33m(running {running_subs})\033[0m" if running_subs else "")
-    subs_seg = f" \033[2m|\033[0m {f_subs}" if f_subs else ""
+        extra_parts.append(f"\033[2msub:\033[0m\033[35m{len(subs)}\033[0m" + (f" \033[33m(running {running_subs})\033[0m" if running_subs else ""))
+    try:
+        task_count = int(stdin_data.get("task_count") or 0)
+    except (TypeError, ValueError):
+        task_count = 0
+    if task_count > 0:
+        extra_parts.append(f"\033[2mtasks:\033[0m\033[35m{task_count}\033[0m")
+    subs_seg = (" \033[2m|\033[0m " + " \033[2m|\033[0m ".join(extra_parts)) if extra_parts else ""
 
     update_available = cache.get("update_available", False)
     f_session = f"\033[2msession:\033[0m\033[32m{session_mins}m\033[0m"
@@ -599,7 +649,9 @@ def main():
     line2 = f"  {f_model} \033[2m|\033[0m {f_quota}{usage_seg} \033[2m|\033[0m {f_state}{subs_seg} \033[2m|\033[0m {f_session}"
     
     # --- 第三行 ---
-    f_ctx = f"\033[2mctx:\033[0m{bar_ctx}{pct_ctx_str}"
+    ctx_size = ctx_win.get("context_window_size") if isinstance(ctx_win, dict) else None
+    f_ctx_size = f"\033[2m/{format_tokens(ctx_size)}\033[0m" if ctx_size else ""
+    f_ctx = f"\033[2mctx:\033[0m{bar_ctx}{pct_ctx_str}{f_ctx_size}"
     if stdin_data.get("exceeds_200k_tokens"):
         f_ctx += " \033[31;1m⚠>200k\033[0m"
     f_stats = f"\033[2mTools:\033[0m\033[35m{tool_calls}\033[0m \033[2m| Artifacts:\033[0m\033[35m{artifact_count}\033[0m \033[2m| Steps:\033[0m\033[35m{steps}\033[0m"
@@ -614,10 +666,14 @@ def main():
     else:
         line3 = f"  {f_ctx} \033[2m|\033[0m {f_tokens} \033[2m|\033[0m {f_stats}"
     
-    if f_line1:
-        print(f"{f_line1}\n{line2}\n{line3}")
-    else:
-        print(f"{line2}\n{line3}")
+    try:
+        term_width = int(stdin_data.get("terminal_width") or 0)
+    except (TypeError, ValueError):
+        term_width = 0
+    lines_out = [f_line1, line2, line3] if f_line1 else [line2, line3]
+    if term_width >= 20:
+        lines_out = [truncate_ansi_line(l, term_width) for l in lines_out]
+    print("\n".join(lines_out))
 
 if __name__ == "__main__":
     main()
