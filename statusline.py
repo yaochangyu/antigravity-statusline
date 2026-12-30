@@ -12,9 +12,30 @@ LAST_STDIN = os.path.join(BASE_DIR, "scratch", "last_stdin.json")
 LOCK_FILE = os.path.join(BASE_DIR, "scratch", "statusline.lock")
 GIT_CACHE_FILE = os.path.join(BASE_DIR, "scratch", "git_status_cache.json")
 GIT_CACHE_TTL = 5  # seconds
+GIT_CACHE_MAX_ENTRIES = 20
+GIT_STATUS_TIMEOUT = 1.0  # seconds
+GIT_FALLBACK_TIMEOUT = 0.5  # seconds
+CCUSAGE_RETRY_COOLDOWN = 600  # seconds when ccusage is unavailable
 VERSION = "1.0.5"
 CACHE_TTL = 30  # 30 seconds
 EXTRA_LIMIT = 20.00  # 預設額外限額為 $20.00 美元
+
+def _atomic_write_json(path, data, indent=None, ensure_ascii=True):
+    """以暫存檔 + os.replace 原子寫入 JSON，避免併發讀寫造成快取損毀。"""
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=indent, ensure_ascii=ensure_ascii)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
 
 def setup_io():
     """Windows 終端啟用 ANSI 跳脫序列（不呼叫 cmd.exe），並確保 stdin/stdout/stderr 皆以 UTF-8 處理。"""
@@ -54,12 +75,16 @@ def get_ccusage_usage(kind, period):
     輸入 = inputTokens + cacheCreationTokens + cacheReadTokens，輸出 = outputTokens。
     """
     import shutil
-    npx_bin = shutil.which("npx.cmd" if os.name == "nt" else "npx")
-    if not npx_bin:
-        return None
+    ccusage_bin = shutil.which("ccusage.cmd" if os.name == "nt" else "ccusage")
+    if ccusage_bin:
+        cmd = [ccusage_bin, kind, "--json"]
+    else:
+        npx_bin = shutil.which("npx.cmd" if os.name == "nt" else "npx")
+        if not npx_bin:
+            return None
+        cmd = [npx_bin, "--no-install", "ccusage", kind, "--json"]
     try:
-        res = subprocess.run([npx_bin, "--no-install", "ccusage", kind, "--json"],
-                             timeout=10, **_subproc_kwargs(shell=False))
+        res = subprocess.run(cmd, timeout=10, **_subproc_kwargs(shell=False))
         if res.returncode != 0:
             return None
         payload = json.loads(res.stdout)
@@ -91,12 +116,7 @@ def update_cache():
         pass
 
     try:
-        # 1. 取得今日 / 本月 token 用量 (ccusage)；查詢失敗時為 None，statusline 會隱藏該欄位
-        now_dt = datetime.now()
-        today_usage = get_ccusage_usage("daily", now_dt.strftime("%Y-%m-%d"))
-        month_usage = get_ccusage_usage("monthly", now_dt.strftime("%Y-%m"))
-
-        # 讀取現有快取以保留 session_start_time 及版本檢查狀態
+        # 讀取現有快取以保留 session_start_time、版本檢查與 ccusage 冷卻狀態
         existing_cache = {}
         if os.path.exists(CACHE_FILE):
             try:
@@ -105,8 +125,21 @@ def update_cache():
             except:
                 pass
 
-        # 檢查更新 (每 6 小時一次，以 ETag + SHA-256 比對遠端內容)
         now = time.time()
+        # 1. 取得今日 / 本月 token 用量 (ccusage)；若先前偵測未安裝則在冷卻期內略過，避免每 30 秒空轉啟動 npx
+        ccusage_retry_after = float(existing_cache.get("ccusage_retry_after") or 0)
+        if now >= ccusage_retry_after:
+            now_dt = datetime.now()
+            today_usage = get_ccusage_usage("daily", now_dt.strftime("%Y-%m-%d"))
+            month_usage = get_ccusage_usage("monthly", now_dt.strftime("%Y-%m"))
+            if today_usage is None and month_usage is None:
+                ccusage_retry_after = now + CCUSAGE_RETRY_COOLDOWN
+            else:
+                ccusage_retry_after = 0
+        else:
+            today_usage = existing_cache.get("today_usage")
+            month_usage = existing_cache.get("month_usage")
+        # 檢查更新 (每 6 小時一次，以 ETag + SHA-256 比對遠端內容)
         last_check = existing_cache.get("last_version_check", 0)
         update_available = existing_cache.get("update_available", False)
         remote_etag = existing_cache.get("remote_etag")
@@ -158,6 +191,7 @@ def update_cache():
         cache_data = {
             "today_usage": today_usage,
             "month_usage": month_usage,
+            "ccusage_retry_after": ccusage_retry_after,
             "session_id": existing_cache.get("session_id"),
             "session_start_time": existing_cache.get("session_start_time"),
             "last_version_check": last_check,
@@ -166,9 +200,7 @@ def update_cache():
             "updated_at": now
         }
         
-        os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
-        with open(CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(cache_data, f)
+        _atomic_write_json(CACHE_FILE, cache_data)
             
     except Exception as e:
         error_log = os.path.join(BASE_DIR, "scratch", "statusline_update_error.txt")
@@ -196,7 +228,7 @@ def _get_git_branch_fallback(cwd):
     try:
         res = subprocess.run(
             ["git", "--no-optional-locks", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
-            timeout=1, **_subproc_kwargs(shell=False)
+            timeout=GIT_FALLBACK_TIMEOUT, **_subproc_kwargs(shell=False)
         )
         if res.returncode == 0:
             branch = res.stdout.strip()
@@ -206,11 +238,26 @@ def _get_git_branch_fallback(cwd):
         pass
     return ""
 
+def _read_git_cache_entries():
+    try:
+        if os.path.exists(GIT_CACHE_FILE):
+            with open(GIT_CACHE_FILE, "r", encoding="utf-8") as f:
+                gc = json.load(f)
+            if isinstance(gc, dict) and isinstance(gc.get("entries"), dict):
+                return gc["entries"]
+    except Exception:
+        pass
+    return {}
+
 def _write_git_cache(norm_cwd, value):
     try:
-        os.makedirs(os.path.dirname(GIT_CACHE_FILE), exist_ok=True)
-        with open(GIT_CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"cwd": norm_cwd, "ts": time.time(), "value": value}, f)
+        entries = _read_git_cache_entries()
+        entries[norm_cwd] = {"ts": time.time(), "value": value}
+        if len(entries) > GIT_CACHE_MAX_ENTRIES:
+            oldest = sorted(entries.items(), key=lambda kv: float(kv[1].get("ts", 0)))
+            for k, _ in oldest[:-GIT_CACHE_MAX_ENTRIES]:
+                entries.pop(k, None)
+        _atomic_write_json(GIT_CACHE_FILE, {"entries": entries})
     except Exception:
         pass
 
@@ -218,14 +265,13 @@ def get_git_status_str(cwd):
     if not cwd or not os.path.exists(cwd):
         return ""
     norm_cwd = os.path.normpath(cwd)
-    try:
-        if os.path.exists(GIT_CACHE_FILE):
-            with open(GIT_CACHE_FILE, "r", encoding="utf-8") as f:
-                gc = json.load(f)
-            if isinstance(gc, dict) and gc.get("cwd") == norm_cwd and (time.time() - float(gc.get("ts", 0))) < GIT_CACHE_TTL:
-                return gc.get("value", "")
-    except Exception:
-        pass
+    entries = _read_git_cache_entries()
+    cached_entry = entries.get(norm_cwd)
+    stale_value = ""
+    if isinstance(cached_entry, dict):
+        stale_value = cached_entry.get("value", "")
+        if (time.time() - float(cached_entry.get("ts", 0))) < GIT_CACHE_TTL:
+            return stale_value
 
     result = ""
     try:
@@ -233,10 +279,10 @@ def get_git_status_str(cwd):
         try:
             status_res = subprocess.run(
                 ["git", "--no-optional-locks", "-C", cwd, "status", "-b", "--porcelain"],
-                timeout=3, **_subproc_kwargs(shell=False)
+                timeout=GIT_STATUS_TIMEOUT, **_subproc_kwargs(shell=False)
             )
         except subprocess.TimeoutExpired:
-            result = _get_git_branch_fallback(cwd)
+            result = _get_git_branch_fallback(cwd) or stale_value
             _write_git_cache(norm_cwd, result)
             return result
         if status_res.returncode != 0:
@@ -384,66 +430,85 @@ def f_usage(label, usage):
         return ""
     return f"\033[2m{label}:\033[0m\033[33m↑{format_tokens(usage.get('in'))} ↓{format_tokens(usage.get('out'))}\033[0m"
 
-def parse_transcript(transcript_path):
+def parse_transcript_and_usage(transcript_path):
+    """單趟掃描 transcript.jsonl，同時回傳 (tool_calls, steps, last_prompt, active_skill, usage)。"""
     tool_calls = 0
     steps = 0
     last_prompt = "none"
     active_skill = None
-    
-    transcript_path = resolve_transcript(transcript_path)
-    if not transcript_path:
-        return tool_calls, steps, last_prompt, active_skill
-        
+    usage = {"in_tok": 0, "out_tok": 0, "cache_read": 0, "compactions": 0, "errors": 0}
+
+    resolved = resolve_transcript(transcript_path)
+    if not resolved:
+        return tool_calls, steps, last_prompt, active_skill, usage
+
     try:
         import re
         skill_re = re.compile(r"<SKILL>The user has explicitly invoked the \(([^)]+)\) skill")
         html_re = re.compile(r'<[^>]+>')
-        
-        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
+
+        with open(resolved, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 if not line.startswith('{'):
                     continue
                 steps += 1
-                
-                # Fast pre-filtering: skip json.loads if the line does not contain keywords
+
                 has_tool_calls = "tool_calls" in line
                 has_user_input = "USER_INPUT" in line
-                if not (has_tool_calls or has_user_input):
+                has_tokens = '"input_tokens"' in line
+                has_checkpoint = "CHECKPOINT" in line
+                has_error = "ERROR_MESSAGE" in line
+                if not (has_tool_calls or has_user_input or has_tokens or has_checkpoint or has_error):
                     continue
-                    
+
                 try:
                     data = json.loads(line)
-                    if has_tool_calls:
-                        t_calls = data.get("tool_calls", [])
-                        if isinstance(t_calls, list):
-                            tool_calls += len(t_calls)
-                            for tc in t_calls:
-                                if tc.get("name") == "view_file":
-                                    args = tc.get("args", {})
-                                    if args.get("IsSkillFile") is True or str(args.get("IsSkillFile")).lower() == "true":
-                                        path = args.get("AbsolutePath", "")
-                                        if path:
-                                            parts = path.replace("\\", "/").split("/")
-                                            if len(parts) >= 2:
-                                                active_skill = parts[-2]
-                                                
-                    if has_user_input and data.get("type") == "USER_INPUT":
-                        content = data.get("content", "")
-                        if content:
-                            last_prompt = content.strip().replace("\n", " ")
-                            m = skill_re.search(content)
-                            if m:
-                                active_skill = m.group(1)
-                except:
-                    pass
+                except Exception:
+                    continue
+
+                if has_tool_calls:
+                    t_calls = data.get("tool_calls", [])
+                    if isinstance(t_calls, list):
+                        tool_calls += len(t_calls)
+                        for tc in t_calls:
+                            if tc.get("name") == "view_file":
+                                args = tc.get("args", {})
+                                if args.get("IsSkillFile") is True or str(args.get("IsSkillFile")).lower() == "true":
+                                    path = args.get("AbsolutePath", "")
+                                    if path:
+                                        parts = path.replace("\\", "/").split("/")
+                                        if len(parts) >= 2:
+                                            active_skill = parts[-2]
+
+                t = data.get("type")
+                if has_user_input and t == "USER_INPUT":
+                    content = data.get("content", "")
+                    if content:
+                        last_prompt = content.strip().replace("\n", " ")
+                        m = skill_re.search(content)
+                        if m:
+                            active_skill = m.group(1)
+
+                if has_tokens and "input_tokens" in data:
+                    usage["in_tok"] += int(data.get("input_tokens") or 0)
+                    usage["out_tok"] += int(data.get("output_tokens") or 0)
+                    usage["cache_read"] += int(data.get("cache_read_tokens") or 0)
+                if t == "CHECKPOINT":
+                    usage["compactions"] += 1
+                elif t == "ERROR_MESSAGE":
+                    usage["errors"] += 1
     except Exception:
         pass
-        
+
     if last_prompt != "none":
         last_prompt = html_re.sub('', last_prompt).strip()
-        
+
     if len(last_prompt) > 15:
         last_prompt = last_prompt[:15] + "..."
+    return tool_calls, steps, last_prompt, active_skill, usage
+
+def parse_transcript(transcript_path):
+    tool_calls, steps, last_prompt, active_skill, _ = parse_transcript_and_usage(transcript_path)
     return tool_calls, steps, last_prompt, active_skill
 
 DONE_SUB_STATUSES = ("completed", "done", "failed", "error", "killed")
@@ -463,33 +528,7 @@ def resolve_transcript(transcript_path):
 
 def parse_usage(transcript_path):
     """離線統計本對話 transcript.jsonl 的 token、快取命中、壓縮與錯誤次數（不需 agy 執行中）。"""
-    usage = {"in_tok": 0, "out_tok": 0, "cache_read": 0, "compactions": 0, "errors": 0}
-    path = resolve_transcript(transcript_path)
-    if not path:
-        return usage
-    try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if not line.startswith("{"):
-                    continue
-                # 預先過濾：只解析可能含統計欄位的行
-                if not ('"input_tokens"' in line or "CHECKPOINT" in line or "ERROR_MESSAGE" in line):
-                    continue
-                try:
-                    data = json.loads(line)
-                except Exception:
-                    continue
-                if "input_tokens" in data:
-                    usage["in_tok"] += int(data.get("input_tokens") or 0)
-                    usage["out_tok"] += int(data.get("output_tokens") or 0)
-                    usage["cache_read"] += int(data.get("cache_read_tokens") or 0)
-                t = data.get("type")
-                if t == "CHECKPOINT":
-                    usage["compactions"] += 1
-                elif t == "ERROR_MESSAGE":
-                    usage["errors"] += 1
-    except Exception:
-        pass
+    _, _, _, _, usage = parse_transcript_and_usage(transcript_path)
     return usage
 
 def main():
@@ -505,9 +544,7 @@ def main():
             raw_stdin = sys.stdin.buffer.read().decode("utf-8", errors="replace")
             if raw_stdin.strip():
                 stdin_data = json.loads(raw_stdin)
-                os.makedirs(os.path.dirname(LAST_STDIN), exist_ok=True)
-                with open(LAST_STDIN, "w", encoding="utf-8") as f:
-                    json.dump(stdin_data, f, indent=2, ensure_ascii=False)
+                _atomic_write_json(LAST_STDIN, stdin_data, indent=2, ensure_ascii=False)
         else:
             if os.name != 'nt':
                 import select
@@ -516,9 +553,7 @@ def main():
                     raw_stdin = sys.stdin.buffer.read().decode("utf-8", errors="replace")
                     if raw_stdin.strip():
                         stdin_data = json.loads(raw_stdin)
-                        os.makedirs(os.path.dirname(LAST_STDIN), exist_ok=True)
-                        with open(LAST_STDIN, "w", encoding="utf-8") as f:
-                            json.dump(stdin_data, f, indent=2, ensure_ascii=False)
+                        _atomic_write_json(LAST_STDIN, stdin_data, indent=2, ensure_ascii=False)
     except Exception:
         pass
 
@@ -546,22 +581,12 @@ def main():
         session_start_time = time.time()
         cache["session_id"] = session_id
         cache["session_start_time"] = session_start_time
-        try:
-            os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
-            with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                json.dump(cache, f)
-        except:
-            pass
+        _atomic_write_json(CACHE_FILE, cache)
 
     if need_update:
         # 搶先更新快取中的 updated_at，防止 30 秒內其他調用重複觸發 update
         cache["updated_at"] = time.time()
-        try:
-            os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
-            with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                json.dump(cache, f)
-        except:
-            pass
+        _atomic_write_json(CACHE_FILE, cache)
         script_path = os.path.abspath(__file__)
         popen_kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if os.name == "nt":
@@ -637,8 +662,7 @@ def main():
     
     # --- 第三行 ---
     transcript_path = stdin_data.get("transcript_path", "")
-    tool_calls, steps, last_prompt, active_skill = parse_transcript(transcript_path)
-    usage = parse_usage(transcript_path)
+    tool_calls, steps, last_prompt, active_skill, usage = parse_transcript_and_usage(transcript_path)
 
     # Context 百分比
     ctx_win = stdin_data.get("context_window", {})
